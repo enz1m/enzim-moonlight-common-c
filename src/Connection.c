@@ -1,10 +1,10 @@
 #include "Limelight-internal.h"
 
+#include <stdatomic.h>
+
 static int stage = STAGE_NONE;
 static ConnListenerConnectionTerminated originalTerminationCallback;
-static bool alreadyTerminated;
-static PLT_THREAD terminationCallbackThread;
-static int terminationCallbackErrorCode;
+static atomic_bool alreadyTerminated;
 
 // Common globals
 char* RemoteAddrString;
@@ -143,10 +143,19 @@ void LiStopConnection(void) {
     }
 }
 
+typedef struct _TERMINATION_CALLBACK_CONTEXT {
+    ConnListenerConnectionTerminated callback;
+    int errorCode;
+} TERMINATION_CALLBACK_CONTEXT, *PTERMINATION_CALLBACK_CONTEXT;
+
 static void terminationCallbackThreadFunc(void* context)
 {
+    PTERMINATION_CALLBACK_CONTEXT ctx = (PTERMINATION_CALLBACK_CONTEXT)context;
+
     // Invoke the client's termination callback
-    originalTerminationCallback(terminationCallbackErrorCode);
+    ctx->callback(ctx->errorCode);
+
+    free(ctx);
 }
 
 // This shim callback runs the client's connectionTerminated() callback on a
@@ -158,21 +167,37 @@ static void terminationCallbackThreadFunc(void* context)
 static void ClInternalConnectionTerminated(int errorCode)
 {
     int err;
+    PTERMINATION_CALLBACK_CONTEXT ctx;
+    PLT_THREAD terminationCallbackThread;
 
-    // Avoid recursion and issuing multiple callbacks
-    if (alreadyTerminated || ConnectionInterrupted) {
+    // Ensure only one thread triggers connection termination
+    if (atomic_exchange_explicit(&alreadyTerminated, true, memory_order_acq_rel)) {
         return;
     }
 
-    terminationCallbackErrorCode = errorCode;
-    alreadyTerminated = true;
+    // If the connection is being stopped, no callback is needed
+    if (ConnectionInterrupted) {
+        return;
+    }
+
+    ctx = (PTERMINATION_CALLBACK_CONTEXT)malloc(sizeof(*ctx));
+    if (ctx == NULL) {
+        Limelog("Failed to allocate termination callback context\n");
+        LC_ASSERT(ctx != NULL);
+        return;
+    }
+
+    ctx->callback = originalTerminationCallback;
+    ctx->errorCode = errorCode;
 
     // Invoke the termination callback on a separate thread
-    err = PltCreateThread("AsyncTerm", terminationCallbackThreadFunc, NULL, &terminationCallbackThread);
+    err = PltCreateThread("AsyncTerm", terminationCallbackThreadFunc, ctx, &terminationCallbackThread);
     if (err != 0) {
         // Nothing we can safely do here, so we'll just assert on debug builds
         Limelog("Failed to create termination thread: %d\n", err);
         LC_ASSERT(err == 0);
+        free(ctx);
+        return;
     }
 
     // Detach the thread since we never wait on it
